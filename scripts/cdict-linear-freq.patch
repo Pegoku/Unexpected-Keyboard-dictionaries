@@ -1,0 +1,17 @@
+--- a/ocaml-cdict/builder/cdict_builder.ml
++++ b/ocaml-cdict/builder/cdict_builder.ml
+@@ -135,8 +135,12 @@
+       (* Compute the 0x10 medians and replace every frequencies by the cluster
+          index they are assigned to. This compresses frequencies to a 4-bits
+          number by loosing information. *)
+-      K_medians.k_medians freq 0x10 ~compare:Int.compare ~renumber:(fun _ c ->
+-          c)
++      if Sys.getenv_opt "CDICT_LINEAR_FREQ" <> None then
++        (* Map the AOSP frequency range [0, 255] linearly to [0, 15]. *)
++        Array.map (fun f -> max 0 (min 15 (f lsr 4))) freq
++      else
++        K_medians.k_medians freq 0x10 ~compare:Int.compare ~renumber:(fun _ c ->
++            c)
+     in
+     of_int_array_raw freq_compressed
+ 
