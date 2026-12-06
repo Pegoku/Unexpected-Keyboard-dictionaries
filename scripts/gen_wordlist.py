@@ -23,7 +23,7 @@ Sources:
   that wordfreq doesn't know about.
 
 Usage:
-  gen_wordlist.py [--case-counts FILE] LANG HUNSPELL_DIR [OLD_main.combined] \\
+  gen_wordlist.py [--case-counts FILE]... LANG HUNSPELL_DIR [OLD_main.combined] \\
     > main_LANG.combined
 
 LANG is one of: ca, es, en_US, en_GB. HUNSPELL_DIR must contain:
@@ -38,7 +38,10 @@ checker accepts it, otherwise the capitalized form, then for Spanish and
 English the mixed case or uppercase forms found in the dictionaries.
 With '--case-counts' (used for Spanish and English, see count_case.py), the
 form that is most frequent in a corpus is used instead, which is needed for
-words like "French" or "Henry" that are also valid in lowercase.
+words like "French" or "Henry" that are also valid in lowercase. Counts from
+both subtitles and Wikipedia are given and must agree: in Wikipedia,
+"College", "Street" or "University" are mostly capitalized because they are
+part of names, and subtitles contain credits ("Visiontext Media").
 
 The 'date' field of the header is taken from the SOURCE_DATE_EPOCH environment
 variable when it is set, to make the output reproducible.
@@ -51,6 +54,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 
@@ -67,8 +71,13 @@ import wordfreq
 # - acronyms: whether to use the mixed case and uppercase forms found in the
 #   dictionaries ("nasa" -> "NASA", "ipad" -> "iPad").
 # - single_letters: words of one letter to keep. Others are skipped.
+# - two_letters: if set, the lowercase words of two letters to keep. The
+#   spell checkers accept many abbreviations ("sq", "yr"). Acronyms of two
+#   letters ("TV", "UK") are kept if frequent enough.
 # - min_zipf_possessive: minimum frequency of the English possessive forms
 #   ("John's"). There are many and they are rarely typed.
+# - contraction_aliases: whether to add aliases without the apostrophe to
+#   contractions ("dont" -> "don't"), see add_contraction_aliases.
 LANGS = {
     "ca": dict(
         wordfreq="ca",
@@ -113,6 +122,9 @@ LANGS = {
         acronyms=True,
         geminate=False,
         single_letters={"a", "e", "o", "u", "y"},
+        two_letters=set("""ah al ay cm da de di dé do eh el en es ex fe ha he id
+            ir ja ji kg km la le lo me mg mi ml mí ni no oh ok os oí re se si
+            so su sé sí te ti tu té tú uf un va ve vi ya yo él""".split()),
     ),
     "en_US": dict(
         wordfreq="en",
@@ -123,17 +135,23 @@ LANGS = {
         whitelist=[
             "ok", "okay", "email", "emails", "online", "wifi", "app", "apps",
             "pdf", "sms", "http", "https", "selfie", "lol", "omg", "btw",
-            "gonna", "wanna", "gotta", "yeah", "hey", "hi", "bye",
+            "gonna", "wanna", "gotta", "yeah", "hey", "hi", "bye", "c'mon",
+            "mcdonald's:McDonald's",
             "whatsapp:WhatsApp", "youtube:YouTube", "instagram:Instagram",
             "tiktok:TikTok", "iphone:iPhone", "ipad:iPad", "facebook:Facebook",
             "twitter:Twitter", "google:Google", "netflix:Netflix",
         ],
-        blacklist=set(),
+        # Accepted by the spell checker but mostly typos or abbreviations.
+        blacklist={"th", "nd", "rd", "ur", "eu", "le", "na"},
         elision=None,
         acronyms=True,
         geminate=False,
         single_letters={"a", "i"},
+        two_letters=set("""ad ah am an as at aw be by cm do eh ex go ha he hi hm
+            ho id if in is it kg km lo ma me mg ml mm my no of oh ok on or ow
+            ox pa so to uh um up us we ya ye yo""".split()),
         min_zipf_possessive=3.0,
+        contraction_aliases=True,
     ),
 }
 LANGS["en_GB"] = dict(
@@ -148,16 +166,39 @@ def hunspell_rejects(words, dic_paths):
     for dic in dic_paths:
         if not rejected:
             break
-        p = subprocess.run(["hunspell", "-d", dic, "-l"],
+        # Print the correct words. Hunspell splits some words at the
+        # apostrophe ("a'court") and prints the parts, a word is accepted
+        # only if it is printed whole.
+        p = subprocess.run(["hunspell", "-d", dic, "-G"],
                            input="\n".join(rejected) + "\n",
                            capture_output=True, text=True, check=True)
-        # Hunspell splits some words (at the apostrophe in Spanish for
-        # example) and reports the parts. Consider such a word rejected.
-        out = set(p.stdout.split())
-        rejected = [w for w in rejected
-                    if w in out or any(part in out
-                                       for part in re.split(r"[^\w·]+", w))]
+        accepted = set(p.stdout.split())
+        rejected = [w for w in rejected if w not in accepted]
     return set(rejected)
+
+
+def with_apostrophe_wordchar(dic_paths, tmpdir):
+    """Hunspell splits words at the apostrophe ("don't") unless it is listed
+    in WORDCHARS. Return the paths to dictionaries where it is, making copies
+    of the affix files in [tmpdir] if needed."""
+    r = []
+    for i, dic in enumerate(dic_paths):
+        with open(dic + ".aff", encoding="utf-8") as f:
+            aff = f.read()
+        m = re.search(r"^WORDCHARS (\S*)", aff, re.MULTILINE)
+        if m and "'" in m.group(1):
+            r.append(dic)
+            continue
+        if m:
+            aff = aff[:m.end()] + "'" + aff[m.end():]
+        else:
+            aff += "\nWORDCHARS '\n"
+        copy = os.path.join(tmpdir, "%d_%s" % (i, os.path.basename(dic)))
+        with open(copy + ".aff", "w", encoding="utf-8") as f:
+            f.write(aff)
+        os.symlink(os.path.abspath(dic + ".dic"), copy + ".dic")
+        r.append(copy)
+    return r
 
 
 # cdict stores frequencies on 4 bits: it groups the input frequencies into 16
@@ -219,6 +260,59 @@ def read_aosp_wordlist(path):
     return words
 
 
+def read_aosp_typos(path):
+    """Shortcuts of the words marked 'not_a_word' in an AOSP word list. These
+    are common typos and their correction ("wierd" -> "weird")."""
+    typos = {}
+    word = None
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            m = re.match(r"^ word=([^,]+),(.*)", line)
+            if m:
+                word = m.group(1) if "not_a_word=true" in m.group(2) else None
+                continue
+            m = re.match(r"^  shortcut=([^,]+),", line)
+            if m and word is not None:
+                typos.setdefault(word, m.group(1))
+    return typos
+
+
+# Contractions of "is" or "has". Other words ending in "'s" are possessives,
+# which don't get an alias.
+S_CONTRACTIONS = {
+    "it's", "he's", "she's", "that's", "what's", "there's", "here's", "who's",
+    "where's", "how's", "when's", "why's", "let's", "everything's",
+    "nothing's", "something's", "everyone's", "everybody's", "somebody's",
+    "someone's", "nobody's", "one's",
+}
+
+
+def add_contraction_aliases(result, aliases):
+    """The keyboard treats the apostrophe as part of a word and cdict-tool
+    doesn't make aliases without it. Add an alias for contractions typed
+    without the apostrophe ("dont" -> "don't", "im" -> "I'm"). A word that is
+    10 times less frequent than the contraction and is not frequent is
+    replaced by the alias, as it is then mostly a misspelling ("cant" for
+    "can't"). Others are kept ("ill", "well", "its")."""
+    by_lower = {}
+    for w in result:
+        by_lower.setdefault(w.lower(), []).append(w)
+    contractions = sorted(
+        (w for w in result if "'" in w and result[w] >= 3.0
+         and (not w.endswith("'s") or w.lower() in S_CONTRACTIONS)),
+        key=lambda w: result[w])
+    for c in contractions:  # Least frequent first, the last one is kept
+        plain = c.replace("'", "").lower()
+        existing = by_lower.get(plain, [])
+        if not existing:
+            aliases[plain] = c
+        elif (existing == [plain] and result[plain] < 4.5
+              and result[c] - result[plain] >= 1.0):
+            del result[plain]
+            del by_lower[plain]
+            aliases[plain] = c
+
+
 def parse_whitelist(entries):
     """Entries are "word" or "word:Stored form"."""
     r = {}
@@ -254,12 +348,13 @@ def read_case_counts(path):
 
 def choose_case(forms, case_counts):
     """Choose between "may", "May" and "MAY". A form is preferred over the
-    previous ones if it appears twice as often in the middle of phrases."""
+    previous ones if it appears 3 times as often in the middle of phrases, in
+    every corpus."""
     best = forms[0]
     if case_counts is None:
         return best
     for f in forms[1:]:
-        if case_counts.get(f, 0) > 2 * case_counts.get(best, 0):
+        if all(c.get(f, 0) > 3 * c.get(best, 0) for c in case_counts):
             best = f
     return best
 
@@ -271,10 +366,11 @@ def main():
     ap.add_argument("lang", choices=list(LANGS))
     ap.add_argument("hunspell_dir")
     ap.add_argument("old_wordlist", nargs="?")
-    ap.add_argument("--case-counts", metavar="FILE",
+    ap.add_argument("--case-counts", metavar="FILE", action="append",
                     help="Output of count_case.py. Choose the capitalization"
                     " of words accepted in several forms by the spell checker"
-                    " from how they appear in a corpus.")
+                    " from how they appear in a corpus. Can be repeated, the"
+                    " corpora must then agree.")
     args = ap.parse_args()
     lang = args.lang
     conf = LANGS[lang]
@@ -313,10 +409,12 @@ def main():
                              and w.endswith("'s")):
                 candidates[w] = 1.0
 
+    tmpdir = tempfile.TemporaryDirectory()
+    dics = with_apostrophe_wordchar(dics, tmpdir.name)
     lower = list(candidates)
     rej_lower = hunspell_rejects(lower, dics)
-    case_counts = read_case_counts(args.case_counts) if args.case_counts \
-        else None
+    case_counts = [read_case_counts(f) for f in args.case_counts] \
+        if args.case_counts else None
     # Without case counts, the capitalized form is only tried when the
     # lowercase form is rejected. Hunspell accepts the capitalized and
     # uppercase forms of every accepted word.
@@ -348,9 +446,27 @@ def main():
             if not forms:
                 continue
             out = choose_case(forms, case_counts)
+        if len(out) == 2 and conf.get("two_letters") is not None \
+                and out not in whitelist.values() \
+                and (out not in conf["two_letters"] if out.islower()
+                     else zipf < 4.3):
+            continue
         result[out] = max(result.get(out, 0), zipf)
 
     drop_shadowing_misspellings(result)
+
+    # Aliases: word typed -> word suggested
+    aliases = {}
+    if conf.get("contraction_aliases"):
+        add_contraction_aliases(result, aliases)
+    # Keep the typo corrections of the old list, unless the typo is a word.
+    if old_wordlist:
+        lower_words = {w.lower() for w in result}
+        for typo, fix in read_aosp_typos(old_wordlist).items():
+            if typo.lower() not in lower_words and typo not in aliases \
+                    and (fix in result or " " in fix):
+                aliases[typo] = fix
+
     date = int(os.environ.get("SOURCE_DATE_EPOCH") or time.time())
     locale = lang
     out = sys.stdout
@@ -359,9 +475,18 @@ def main():
     # Least frequent words first: when several words share the same alias
     # ("gracies" for "gràcies" and "graciés"), cdict-tool keeps the alias of
     # the word that appears last in the file.
-    for w, zipf in sorted(result.items(), key=lambda x: (x[1], x[0])):
-        out.write(" word=%s, f=%d\n" % (w, zipf_to_aosp_freq(zipf)))
-    print("%s: %d words" % (lang, len(result)), file=sys.stderr)
+    # Aliases get the frequency of the word they stand for.
+    entries = [(zipf, w, None) for w, zipf in result.items()]
+    entries += [(result.get(fix, 1.0), typo, fix)
+                for typo, fix in aliases.items()]
+    for zipf, w, fix in sorted(entries, key=lambda x: (x[0], x[1])):
+        if fix is None:
+            out.write(" word=%s, f=%d\n" % (w, zipf_to_aosp_freq(zipf)))
+        else:
+            out.write(" word=%s, f=%d, not_a_word=true\n  shortcut=%s,"
+                      "f=whitelist\n" % (w, zipf_to_aosp_freq(zipf), fix))
+    print("%s: %d words, %d aliases" % (lang, len(result), len(aliases)),
+          file=sys.stderr)
 
 
 if __name__ == "__main__":
